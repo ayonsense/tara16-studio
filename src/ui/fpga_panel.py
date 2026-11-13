@@ -18,8 +18,9 @@ Protocol (115200 8N1), byte address A (even), word count C, big-endian words:
   Read : b'R' + A(2) + C(2)            -> C words (2C bytes)
   Write: b'W' + A(2) + C(2) + 2C data  -> b'K'
   Hold : b'H'    Run/release: b'G'
+  Keys : b'K' + one-hot key byte        -> no reply
 """
-import os, struct, random
+import os, struct, random, threading
 
 # pyserial is optional: the rest of the simulator must still run without it.
 try:
@@ -141,26 +142,39 @@ def assemble_tara(path):
 
 class TaraLink:
     CHUNK = 64
-    def __init__(self): self.ser = None
-    def open(self, port, baud=115200):
-        self.close(); self.ser = serial.Serial(port, baud, timeout=3.0, write_timeout=3.0)
-    def close(self):
-        if self.ser and self.ser.is_open: self.ser.close()
+    def __init__(self):
         self.ser = None
+        self._io_lock = threading.RLock()
+    def open(self, port, baud=115200):
+        with self._io_lock:
+            self.close()
+            self.ser = serial.Serial(port, baud, timeout=3.0, write_timeout=3.0)
+            self.set_keys(0)
+    def close(self):
+        with self._io_lock:
+            if self.ser and self.ser.is_open:
+                try:
+                    self.set_keys(0)
+                except Exception:
+                    pass
+                self.ser.close()
+            self.ser = None
     @property
     def is_open(self): return self.ser is not None and self.ser.is_open
     def ping(self):
-        self.ser.reset_input_buffer(); self.ser.write(b'P'); return self.ser.read(1) == b'\xA5'
+        with self._io_lock:
+            self.ser.reset_input_buffer(); self.ser.write(b'P'); return self.ser.read(1) == b'\xA5'
     def _read_chunk(self, addr, n):
         self.ser.reset_input_buffer(); self.ser.write(b'R'+struct.pack('>HH', clamp_even_addr(addr), n))
         data = self.ser.read(2*n)
         if len(data) != 2*n: raise IOError(f"short read @0x{addr:03X}: got {len(data)}/{2*n} bytes")
         return data
     def read_words(self, addr, n):
-        addr = clamp_even_addr(addr); n = max(0, min(n, remaining_words(addr))); out, off = b'', 0
-        while off < n:
-            k = min(self.CHUNK, n-off); out += self._read_chunk(addr+off*2, k); off += k
-        return [(out[2*i] << 8) | out[2*i+1] for i in range(n)]
+        with self._io_lock:
+            addr = clamp_even_addr(addr); n = max(0, min(n, remaining_words(addr))); out, off = b'', 0
+            while off < n:
+                k = min(self.CHUNK, n-off); out += self._read_chunk(addr+off*2, k); off += k
+            return [(out[2*i] << 8) | out[2*i+1] for i in range(n)]
     def _write_chunk(self, addr, words):
         p = b'W'+struct.pack('>HH', clamp_even_addr(addr), len(words))
         p += b''.join(struct.pack('>H', w & 0xFFFF) for w in words)
@@ -169,19 +183,28 @@ class TaraLink:
             raise IOError(f"short write @0x{addr:03X}: sent {written}/{len(p)} bytes")
         return self.ser.read(1) == b'K'
     def write_words(self, addr, words):
-        addr = clamp_even_addr(addr); words = list(words)[:remaining_words(addr)]; off = 0
-        while off < len(words):
-            k = min(self.CHUNK, len(words)-off)
-            if not self._write_chunk(addr+off*2, words[off:off+k]):
-                return False
-            off += k
-        return True
+        with self._io_lock:
+            addr = clamp_even_addr(addr); words = list(words)[:remaining_words(addr)]; off = 0
+            while off < len(words):
+                k = min(self.CHUNK, len(words)-off)
+                if not self._write_chunk(addr+off*2, words[off:off+k]):
+                    return False
+                off += k
+            return True
     def hold(self):
-        if self.ser.write(b'H') != 1:
-            raise IOError("could not hold the FPGA CPU")
+        with self._io_lock:
+            if self.ser.write(b'H') != 1:
+                raise IOError("could not hold the FPGA CPU")
     def go(self):
-        if self.ser.write(b'G') != 1:
-            raise IOError("could not start the FPGA CPU")
+        with self._io_lock:
+            if self.ser.write(b'G') != 1:
+                raise IOError("could not start the FPGA CPU")
+    def set_keys(self, bits):
+        """Forward held game keys to the FPGA without disturbing UART traffic."""
+        with self._io_lock:
+            packet = b'K' + bytes([int(bits) & 0x1F])
+            if self.ser.write(packet) != len(packet):
+                raise IOError("could not send keyboard state to the FPGA")
 
 
 class _SerialOperation(QThread):
@@ -574,6 +597,11 @@ class FpgaMonitorPanel(QWidget):
         self.bit_path.setPlaceholderText("tara_top.bit — the synthesised TARA processor")
         self.bit_path.textChanged.connect(self._bit_refresh_info)
         path_row.addWidget(self.bit_path, 1)
+        self.btn_included_bit = self._btn(
+            "Use included", QStyle.SP_DriveHDIcon, "ghost", self._bit_use_included)
+        self.btn_included_bit.setToolTip("Select the TARA16 bitstream installed with Studio")
+        self.btn_included_bit.setEnabled(bool(bs.bundled_bitstream()))
+        path_row.addWidget(self.btn_included_bit)
         path_row.addWidget(self._btn("Browse…", QStyle.SP_DirOpenIcon, "ghost", self._bit_browse))
         setup.addLayout(path_row)
 
@@ -642,9 +670,18 @@ class FpgaMonitorPanel(QWidget):
             self.bit_info.setText(f"⚠ {e}")
             return
         text = bs.describe_bitstream(info)
+        bundled = bs.bundled_bitstream()
+        if bundled and os.path.realpath(path) == os.path.realpath(bundled):
+            text = "Included with TARA Studio  ·  " + text
         if not bs.part_matches_board(info):
             text += f"   ⚠ built for {info['part']}, not the Basys 3's {bs.EXPECTED_PART}"
         self.bit_info.setText(text)
+
+    def _bit_use_included(self):
+        """Restore Studio's packaged Basys 3 image after a custom selection."""
+        path = bs.bundled_bitstream()
+        if path:
+            self.bit_path.setText(path)
 
     def _bit_browse(self):
         start = os.path.dirname(self.bit_path.text().strip()) or os.path.expanduser("~")
@@ -971,6 +1008,17 @@ class FpgaMonitorPanel(QWidget):
             return False
         self.serial_link.close()
         return True
+
+    def set_host_keys(self, bits):
+        """Forward Studio's Display-canvas keys to a connected physical board."""
+        if self._using_simulator() or not self.serial_link.is_open:
+            return False
+        try:
+            self.serial_link.set_keys(bits)
+            return True
+        except Exception as error:
+            self._status(f"keyboard forwarding failed: {error}", ok=False)
+            return False
     def _conn_style(self, connected):
         self.btn_conn.setObjectName("danger" if connected else "")
         self.btn_conn.style().unpolish(self.btn_conn); self.btn_conn.style().polish(self.btn_conn)
@@ -1203,9 +1251,10 @@ class FpgaMonitorPanel(QWidget):
         program-load controls.</p>
         <h3 style='color:{ACCENT2}'>Bitstream — after a cold boot</h3>
         <p>A freshly powered Basys 3 has an empty fabric: there is no TARA processor yet,
-        so <b>Connect</b> will not find one. Open <b>Board Setup</b>, browse to the Vivado
-        <code>.bit</code> and press <b>Program FPGA</b> to configure the board over JTAG —
-        <i>no Vivado needed</i>. <b>Program destination</b> selects where it is loaded:</p>
+        so <b>Connect</b> will not find one. Open <b>Board Setup</b> and press
+        <b>Program FPGA</b> to send Studio's included TARA16 bitstream over JTAG.
+        You can also browse to a different <code>.bit</code> file. No Vivado build is
+        needed to use the included image. <b>Program destination</b> selects where it is loaded:</p>
         <ul>
         <li><b>FPGA SRAM (volatile)</b> — ~2 s, runs immediately, gone at the next power
         cycle. This is the normal demo path; the tool then re-opens the UART for you.</li>
@@ -1231,6 +1280,14 @@ class FpgaMonitorPanel(QWidget):
         assembles, holds the CPU, streams the code to 0x000, and starts it — no
         re-synthesis. Pause the CPU (sw[0]=0) before manual pokes; Load &amp;&amp; Run resets
         the CPU around its write for you.</p>
+        <h3 style='color:{ACCENT2}'>Basys 3 game switches</h3>
+        <p>For Snake, Ping Pong and the other interactive examples use
+        <b>SW0 up</b> (run), <b>SW1 down</b> (playable slow clock),
+        <b>SW2 down</b> (external loader off), and <b>SW4 down</b> (quit off).
+        If SW4 is up the game deliberately halts after drawing its initial frame.
+        After changing these switches, press the centre button once to restart.
+        A keyboard connected to the Basys 3 USB-HID port and the arrow/WASD keys
+        used on Studio's Display canvas are both combined with the board buttons.</p>
         """
         dlg = QDialog(self); dlg.setWindowTitle("Help — FPGA Memory Tool"); dlg.resize(620, 560)
         v = QVBoxLayout(dlg); tb = QTextBrowser(); tb.setHtml(html)

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "taracpu"
-version = "1.3.5"
+version = "1.3.7"
 description = "C compiler, assembly simulator and FPGA tools for the TARA16 teaching processor."
 readme = "README.md"
 requires-python = ">=3.9"
@@ -27,6 +27,7 @@ include = ["src*", "taracpu*"]
 [tool.setuptools.package-data]
 "src" = [
     "assets/*",
+    "assets/*.bit",
     "assets/logo/*",
     "examples/progs/*.tara",
     "examples/progs/Basic/*.tara",

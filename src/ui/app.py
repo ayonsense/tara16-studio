@@ -35,6 +35,21 @@ from src.ui.compiler_panel import CompilerPanel
 from src.usage.analytics import UsageAnalytics
 from src.usage.tracking import UsageActivityTracker
 
+
+# Bundled games do substantial drawing before their first frame.  Leaving the
+# teaching-oriented 10 Hz default selected makes them appear frozen for several
+# minutes, so choose the speed documented by each example when it is loaded.
+_GAME_CLOCK_HZ = {
+    ("assembly", "Games/snake"): 1000.0,
+    ("assembly", "Games/ping_pong"): 2000.0,
+    ("assembly", "Games/flappy_bird"): 8000.0,
+    ("assembly", "Games/racing"): 1000.0,
+    ("c", "Games/snake"): 5000.0,
+    ("c", "Games/ping_pong"): 5000.0,
+    ("c", "Games/flappy_bird"): 5000.0,
+    ("c", "Games/racing"): 5000.0,
+}
+
 # ─── Main window ───────────────────────────────────────────────────────────────
 class TaraSimWindow(QMainWindow):
     def __init__(self, usage_stats=None):
@@ -318,6 +333,7 @@ class TaraSimWindow(QMainWindow):
         self.control_panel.btn_step.setEnabled(True)
         self.control_panel.btn_run.setEnabled(True)
         self._set_ready_badge()
+        self._apply_example_runtime_settings(usage_context)
         self._update_all()
         self.status.showMessage(
             f"Loaded {len(words)} instructions from {source_label} into simulator memory."
@@ -325,6 +341,19 @@ class TaraSimWindow(QMainWindow):
         self._loaded_usage_context = usage_context
         self._run(getattr(self.control_panel, "_clock_hz", 10.0), track_usage=False)
         return True
+
+    def _apply_example_runtime_settings(self, usage_context):
+        """Make bundled games immediately visible and playable in Studio."""
+        if not usage_context:
+            return None
+        key = (usage_context.get("example_language"), usage_context.get("example_id"))
+        clock_hz = _GAME_CLOCK_HZ.get(key)
+        if clock_hz is None:
+            return None
+        self.control_panel.set_clock_frequency(clock_hz)
+        self.tabs.setCurrentWidget(self.display_panel)
+        self.display_panel.raster.setFocus()
+        return clock_hz
 
     def _build_ui(self):
         central = QWidget()
@@ -451,6 +480,9 @@ class TaraSimWindow(QMainWindow):
     def _key_register_changed(self, bits):
         """Live keyboard bits from the Display canvas → memory register 0x05FF."""
         self.cpu.mem[DisplayPanel.KEY_REGISTER] = bits & 0xFF
+        panel = getattr(self, "fpga_panel", None)
+        if panel is not None:
+            panel.set_host_keys(bits)
         # Keep the memory browser in sync if it happens to be the visible tab.
         if self.tabs.currentWidget() is self.mem_panel:
             self.mem_panel.update_mem(self.cpu.mem)
@@ -729,9 +761,16 @@ class TaraSimWindow(QMainWindow):
         self.control_panel.btn_run.setEnabled(True)
         self._set_ready_badge()
 
+        game_clock_hz = self._apply_example_runtime_settings(usage_context)
+
         self._update_all()
-        self.status.showMessage(
-            f"Assembled {len(listing)} instructions, {len(labels)} labels. PC=0x0000. Ready to run.")
+        message = f"Assembled {len(listing)} instructions, {len(labels)} labels. PC=0x0000. Ready to run."
+        if game_clock_hz is not None:
+            message += (
+                f" Game mode set to {self.control_panel._format_freq(game_clock_hz)}; "
+                "press Run, then use the arrow keys or WASD."
+            )
+        self.status.showMessage(message)
 
     # ── Step ──────────────────────────────────────────────────────────────────
     def _step(self):

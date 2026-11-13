@@ -206,13 +206,22 @@ def detect_command(exe):
     return [exe, "-b", BOARD, "--detect"]
 
 
+def bundled_bitstream():
+    """Return the bitstream installed with TARA Studio, if present."""
+    src_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    path = os.path.join(src_dir, "assets", "tara_top.bit")
+    return path if os.path.isfile(path) else ""
+
+
 def default_bitstream(settings=None):
-    """Best guess at the TARA bitstream: the last one used, else the one the
-    Verilog build writes inside this checkout."""
+    """Use the last selected file, then the bundled image, then a source build."""
     settings = settings or QSettings(SETTINGS_ORG, SETTINGS_APP)
     last = settings.value(SETTING_BIT, "") or ""
     if last and os.path.isfile(last):
         return last
+    bundled = bundled_bitstream()
+    if bundled:
+        return bundled
     here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))   # src/
     root = os.path.dirname(os.path.dirname(os.path.dirname(here)))       # TARA16/
     for rel in (("verilog", "CPU", "build", "tara_top.bit"),

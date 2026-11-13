@@ -49,7 +49,16 @@ class UsageActivityTracker(QObject):
         while target is not None:
             if target is self.window:
                 return True
-            target = target.parent()
+            # Some Qt QObject subclasses hide QObject.parent() with an
+            # unrelated overload.  QFileSystemModel, which is created by the
+            # Browse dialog, exposes parent(QModelIndex); calling parent()
+            # dynamically therefore raises TypeError inside this global event
+            # filter and aborts the application.  Invoke QObject's ownership
+            # accessor explicitly so every watched QObject is handled alike.
+            try:
+                target = QObject.parent(target)
+            except (RuntimeError, TypeError):
+                return False
         return False
 
     def _is_active(self):

@@ -179,6 +179,13 @@ class DisplayRasterWidget(QWidget):
             self.key_bits_changed.emit(updated)
         e.accept()
 
+    def focusOutEvent(self, event):
+        # Never leave a direction held if the user switches tabs or windows.
+        if self._keys_down:
+            self._keys_down = 0
+            self.key_bits_changed.emit(0)
+        super().focusOutEvent(event)
+
 
 class DisplayColorDialog(QDialog):
     """Small dialog to choose the on/off pixel colours for the display."""

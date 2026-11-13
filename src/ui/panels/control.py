@@ -340,6 +340,10 @@ class ControlPanel(QGroupBox):
         if changed:
             self.sig_clock_changed.emit(self._clock_hz)
 
+    def set_clock_frequency(self, value):
+        """Set the displayed/runtime clock through the normal UI path."""
+        self._set_clock_frequency(float(value))
+
     def _slider_changed(self, value):
         self._set_clock_frequency(self._slider_to_freq(value), update_slider=False)
 
